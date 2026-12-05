@@ -23,6 +23,15 @@ for _entry in (_REPO_ROOT, _PLUGIN_SRC):
 from ucagent.util.config import Config, _merge_config_file
 
 
+@pytest.fixture(autouse=True)
+def isolated_ucagent_home(tmp_path_factory, monkeypatch):
+    """Keep per-user state such as receipt signing keys outside test workspaces."""
+    monkeypatch.setenv(
+        "UCAGENT_WAVEINFO_KEY_DIR",
+        str(tmp_path_factory.mktemp("ucagent_keys")),
+    )
+
+
 @pytest.fixture
 def load_workflow():
     """Load one UnitTest workflow layer with references resolved."""

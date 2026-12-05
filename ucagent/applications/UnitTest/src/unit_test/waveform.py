@@ -1059,6 +1059,7 @@ class WaveInfo(UCTool):
     _RECEIPT_KEY_RELATIVE: ClassVar[Path] = Path(
         ".ucagent/.waveinfo_receipt_key"
     )
+    _RECEIPT_KEY_DIRNAME: ClassVar[str] = "waveinfo_keys"
     _ANALYSIS_CONTEXT_SUFFIXES: ClassVar[frozenset[str]] = frozenset(
         {".py", ".v", ".vh", ".sv", ".svh", ".vhd", ".vhdl", ".scala"}
     )
@@ -1110,12 +1111,45 @@ class WaveInfo(UCTool):
         )
         self.dut_name = dut_name
         self.analysis_receipts = []
+        # Validate the key location eagerly so a misconfigured key directory fails
+        # before any receipt is signed or verified.
+        self._receipt_key_path()
         self._load_analysis_receipts()
 
     def _receipt_store_path(self) -> Path:
         return Path(self.workspace) / self._RECEIPT_STORE_RELATIVE
 
     def _receipt_key_path(self) -> Path:
+        """Return the per-user signing key path for this workspace.
+
+        The key lives outside the workspace so that copying, archiving, or
+        inspecting the workspace never carries the secret used to sign
+        waveform evidence.
+        """
+        digest = hashlib.sha256(
+            os.path.realpath(self.workspace).encode("utf-8")
+        ).hexdigest()[:16]
+        root = self._receipt_key_root()
+        if root.resolve().is_relative_to(Path(self.workspace).resolve()):
+            raise ValueError(
+                f"WaveInfo receipt keys must stay outside the workspace, got '{root}'."
+            )
+        return root / f"{digest}.key"
+
+    @staticmethod
+    def _receipt_key_root() -> Path:
+        """Return the per-user directory that holds receipt signing keys.
+
+        Mirrors the waveform viewer metadata keys, which are also kept under
+        ``~/.ucagent`` so that workspace copies never carry signing secrets.
+        """
+        configured = os.environ.get("UCAGENT_WAVEINFO_KEY_DIR")
+        if configured:
+            return Path(configured).expanduser()
+        return Path.home() / ".ucagent" / WaveInfo._RECEIPT_KEY_DIRNAME
+
+    def _legacy_receipt_key_path(self) -> Path:
+        """Return the workspace-relative location used before the key was relocated."""
         return Path(self.workspace) / self._RECEIPT_KEY_RELATIVE
 
     def _receipt_store_lock(self):
@@ -1168,14 +1202,10 @@ class WaveInfo(UCTool):
     def _read_receipt_key(self, *, create: bool) -> bytes | None:
         path = self._receipt_key_path()
         if path.exists():
-            key = bytes.fromhex(path.read_text(encoding="ascii").strip())
-            if len(key) != 32:
-                raise ValueError(f"Invalid WaveInfo receipt key length in '{path}'.")
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-            return key
+            return self._load_receipt_key_file(path)
+        legacy = self._legacy_receipt_key_path()
+        if legacy.exists():
+            return self._relocate_legacy_receipt_key(legacy, path)
         if not create:
             return None
 
@@ -1194,6 +1224,44 @@ class WaveInfo(UCTool):
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        return key
+
+    def _load_receipt_key_file(self, path: Path) -> bytes:
+        """Read and validate an existing signing key file."""
+        key = bytes.fromhex(path.read_text(encoding="ascii").strip())
+        if len(key) != 32:
+            raise ValueError(f"Invalid WaveInfo receipt key length in '{path}'.")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return key
+
+    def _relocate_legacy_receipt_key(self, legacy: Path, path: Path) -> bytes:
+        """Move a workspace-stored key to the per-user location.
+
+        Existing receipts stay verifiable because the key bytes are preserved;
+        only the location changes.
+        """
+        key = self._load_receipt_key_file(legacy)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            descriptor = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError:
+            return self._load_receipt_key_file(path)
+        try:
+            os.write(descriptor, key.hex().encode("ascii"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            legacy.unlink()
+        except OSError:
+            pass
         return key
 
     def _sign_receipt(self, receipt: dict[str, Any], key: bytes) -> str:
